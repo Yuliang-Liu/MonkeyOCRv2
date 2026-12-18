@@ -1,29 +1,20 @@
-import ast
-import hashlib
 import os
 import json
 import re
 import time
 import torch
-import base64
 import requests
-import warnings
-import zipfile
 import traceback
 import threading
 import queue
 import shutil
-from collections import OrderedDict, deque
+from collections import deque
 from requests import exceptions as requests_exceptions
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from io import BytesIO
-from html import escape
 from pathlib import Path
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Union
-from urllib.parse import urlparse, urlunparse
-from PIL import Image, ImageFile, ImageDraw, ImageOps
+from PIL import Image
 
 try:
     from tqdm import tqdm
@@ -31,6 +22,50 @@ except Exception:
     tqdm = None
 
 from modeling.modeling_preprocessor import Preprocessor
+from utils.artifacts import (
+    MAX_FILENAME_BYTES,
+    build_result_record,
+    draw_layout_pdf,
+    load_all_results,
+    load_markdowns,
+    make_artifact_filename,
+    result2md,
+    zip_dir,
+)
+from utils.document_io import (
+    IMAGE_EXTS,
+    INPUT_EXTS,
+    PDFIUM_LOCK,
+    _PdfRenderer,
+    _list_input_files,
+    _list_single_task_inputs,
+    _load_task_images,
+    _render_pdf_page,
+    get_preprocessed_page_path,
+    image_to_png_data_uri,
+    load_image,
+    load_image_from_base64,
+    load_pdf_images,
+    open_oriented_image,
+    save_picture_block,
+    save_preprocessed_page,
+)
+from utils.model_output import (
+    TABLE_IMAGE_PATTERN,
+    _format_block_content,
+    _format_block_fields,
+    _format_single_task_markdown,
+    _format_single_task_page,
+    _map_bbox_to_image,
+    _normalize_model_item,
+    _parse_tolerant_items,
+    _should_retry_repeat_output,
+    detect_repeat_token,
+    otsl_to_html,
+    parse_end2end_output,
+    process_formula,
+)
+from utils.network import normalize_server_url
 
 ALL_PROMPT = {
     "Caption": "Please output the text content from the image.",
@@ -46,73 +81,6 @@ ALL_PROMPT = {
     "LAYOUT": "Please output the categories and coordinates of the document elements in reading order.",
     "END2END": "List the document elements in reading order, including their categories, coordinates, and the content of each element.",
 }
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
-INPUT_EXTS = IMAGE_EXTS | {".pdf"}
-MAX_FILENAME_BYTES = 255
-# PDFium is not thread-safe. Every in-process PDFium call must share this lock.
-PDFIUM_LOCK = threading.RLock()
-
-
-def make_artifact_filename(stem: str, suffix: str, max_bytes: int = MAX_FILENAME_BYTES) -> str:
-    """Build a deterministic filesystem-safe name without changing names that already fit."""
-    stem = str(stem)
-    suffix = str(suffix)
-    candidate = stem + suffix
-    if len(candidate.encode("utf-8")) <= max_bytes:
-        return candidate
-
-    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:10]
-    trailer = f"_{digest}{suffix}"
-    budget = max_bytes - len(trailer.encode("utf-8"))
-    if budget <= 0:
-        raise ValueError(f"Artifact suffix is too long: {suffix!r}")
-    shortened = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip(" .")
-    return f"{shortened or 'artifact'}{trailer}"
-
-
-def image_to_png_data_uri(image: Image.Image) -> str:
-    buffer = BytesIO()
-    image.convert("RGB").save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
-
-
-def save_picture_block(image: Image.Image, image_dir: Path, doc_name: str, sub_idx: int) -> str:
-    image_dir.mkdir(parents=True, exist_ok=True)
-    image_name = make_artifact_filename(doc_name, f"_sub{sub_idx}.jpg")
-    image.convert("RGB").save(image_dir / image_name, format="JPEG", quality=95)
-    return f"../images/{image_name}"
-
-
-def save_preprocessed_page(image: Image.Image, preprocessed_dir: Path, doc_name: str, page_idx: int) -> str:
-    path = get_preprocessed_page_path(preprocessed_dir, doc_name, page_idx)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    image.convert("RGB").save(path, format="PNG", compress_level=1)
-    return str(path)
-
-
-def get_preprocessed_page_path(preprocessed_dir: Path, doc_name: str, page_idx: int) -> Path:
-    return preprocessed_dir / doc_name / f"page_{page_idx + 1:03}.png"
-
-
-def normalize_server_url(server_url: str) -> str:
-    server_url = (server_url or "").strip().rstrip("/")
-    if not server_url:
-        return ""
-    if "://" not in server_url:
-        server_url = "http://" + server_url
-    parsed = urlparse(server_url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError(f"Unsupported server URL scheme: {parsed.scheme}. Use http:// or https://.")
-    if parsed.scheme == "https" and parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}:
-        warnings.warn(
-            f"Server URL {server_url} uses HTTPS for a local vLLM endpoint. "
-            "vLLM serve defaults to plain HTTP; using http:// instead.",
-            RuntimeWarning,
-        )
-        parsed = parsed._replace(scheme="http")
-        server_url = urlunparse(parsed)
-    return server_url.rstrip("/")
 
 
 class MonkeyOCRv2_ServerParsing:
@@ -310,133 +278,6 @@ class MonkeyOCRv2_ServerParsing:
             session.close()
 
 
-def _extract_balanced_blocks(text: str, left: str, right: str):
-    blocks = []
-    depth = 0
-    start = -1
-    for index, char in enumerate(text):
-        if char == left:
-            if depth == 0:
-                start = index
-            depth += 1
-        elif char == right and depth > 0:
-            depth -= 1
-            if depth == 0 and start != -1:
-                blocks.append(text[start:index + 1])
-                start = -1
-    return blocks
-
-
-def _deduplicate_strings(values):
-    return list(dict.fromkeys(values))
-
-
-def _extract_tolerant_list_blocks(text: str):
-    blocks = _extract_balanced_blocks(text, "[", "]")
-    first = text.find("[")
-    if first != -1:
-        tail = text[first:].strip()
-        missing = tail.count("[") - tail.count("]")
-        if tail and missing > 0:
-            blocks.append(tail + ("]" * missing))
-    return _deduplicate_strings(blocks)
-
-
-def _extract_tolerant_dict_blocks(text: str):
-    blocks = _extract_balanced_blocks(text, "{", "}")
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
-        depth = 0
-        end = None
-        for cursor in range(index, len(text)):
-            if text[cursor] == "{":
-                depth += 1
-            elif text[cursor] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = cursor + 1
-                    break
-        blocks.append(
-            text[index:end]
-            if end is not None
-            else text[index:] + ("}" * max(depth, 1))
-        )
-    return _deduplicate_strings(blocks)
-
-
-def _parse_tolerant_items(text: str, normalize_item):
-    text = (text or "").strip()
-    if not text:
-        return []
-
-    def normalize_list(value):
-        if not isinstance(value, list):
-            return []
-        return [item for raw in value if (item := normalize_item(raw)) is not None]
-
-    try:
-        complete = normalize_list(ast.literal_eval(text))
-        if complete:
-            return complete
-    except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
-        pass
-
-    best = []
-    for block in _extract_tolerant_list_blocks(text):
-        try:
-            current = normalize_list(ast.literal_eval(block))
-            if len(current) > len(best):
-                best = current
-        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
-            continue
-
-    dict_items = []
-    for block in _extract_tolerant_dict_blocks(text):
-        try:
-            item = normalize_item(ast.literal_eval(block))
-            if item is not None:
-                dict_items.append(item)
-        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
-            continue
-    return dict_items if len(dict_items) > len(best) else best
-
-
-def _map_bbox_to_image(bbox, width: int, height: int):
-    x1, y1, x2, y2 = bbox
-    x1, x2 = x1 / 1000.0 * width, x2 / 1000.0 * width
-    y1, y2 = y1 / 1000.0 * height, y2 / 1000.0 * height
-    if x1 > x2:
-        x1, x2 = x2, x1
-    if y1 > y2:
-        y1, y2 = y2, y1
-    x1 = max(0, min(int(round(x1)), width - 1 if width > 0 else 0))
-    y1 = max(0, min(int(round(y1)), height - 1 if height > 0 else 0))
-    x2 = max(x1 + 1, min(int(round(x2)), width))
-    y2 = max(y1 + 1, min(int(round(y2)), height))
-    return [x1, y1, x2, y2]
-
-
-def _normalize_model_item(item, include_content: bool):
-    if not isinstance(item, dict) or "bbox" not in item or "label" not in item:
-        return None
-    bbox = item["bbox"]
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-        return None
-    try:
-        bbox = [float(value) for value in bbox]
-    except (TypeError, ValueError):
-        return None
-    normalized = {
-        "bbox": bbox,
-        "label": item["label"] if isinstance(item["label"], str) else str(item["label"]),
-    }
-    if include_content:
-        content = item.get("content", "")
-        normalized["content"] = content if isinstance(content, str) else str(content or "")
-    return normalized
-
-
 def get_layout(model, images: list[Image.Image]):
     outputs = model.batch_inference(
         images,
@@ -456,323 +297,6 @@ def get_layout(model, images: list[Image.Image]):
             "label": item["label"],
         } for item in items])
     return page_layouts
-
-
-def parse_end2end_output(text: str, image_size: tuple[int, int]) -> tuple[list[dict], list[dict]]:
-    width, height = image_size
-    records = []
-    layouts = []
-    items = _parse_tolerant_items(
-        text,
-        lambda item: _normalize_model_item(item, include_content=True),
-    )
-    for block_idx, item in enumerate(items):
-        bbox = _map_bbox_to_image(item["bbox"], width, height)
-        label = item["label"]
-        records.append({
-            "bbox": bbox,
-            "label": label,
-            "content": (item.get("content") or "").strip(),
-            "_block_idx": block_idx,
-        })
-        layouts.append({"bbox": bbox, "label": label})
-    return records, layouts
-
-
-def otsl_to_html(otsl_str):
-    if not otsl_str or not otsl_str.strip():
-        return "<table></table>"
-    if re.search(r'<otsl>', otsl_str, flags=re.I):
-        return re.sub(
-            r'<otsl>(.*?)</otsl>',
-            lambda match: otsl_to_html(match.group(1)),
-            otsl_str,
-            flags=re.I | re.S,
-        )
-    
-    rows_tokens = otsl_str.split("<nl>")
-    if rows_tokens and rows_tokens[-1] == "":
-        rows_tokens.pop()
-    
-    grid = []
-    
-    for r_idx, row_str in enumerate(rows_tokens):
-        if not row_str.strip():
-            if r_idx >= len(grid):
-                grid.append([])
-            continue
-        
-        # Only OTSL control tags are tokens. Other markup (e.g. <br> or a
-        # nested <table>) is cell content and must remain untouched.
-        parts = re.findall(
-            r'<(fcel|ecel|lcel|ucel|xcel|nl)>(.*?)(?=<(?:fcel|ecel|lcel|ucel|xcel|nl)>|\Z)',
-            row_str, flags=re.DOTALL | re.IGNORECASE,
-        )
-        
-        if r_idx >= len(grid):
-            grid.append([])
-        
-        col_idx = 0
-        
-        for tag, content in parts:
-            while True:
-                while len(grid[r_idx]) <= col_idx:
-                    grid[r_idx].append(None)
-                
-                if grid[r_idx][col_idx] is not None:
-                    col_idx += 1
-                else:
-                    break
-            
-            if tag == 'fcel' or tag == 'ecel':
-                # Do not normalize whitespace. Decode the private OTSL escape
-                # used by html2otsl for literal control-looking tags.
-                text = content.replace("\ue100\ue100", "\ue100")
-                text = re.sub(r"\ue100(fcel|ecel|lcel|ucel|xcel|nl)>", r"<\1>", text, flags=re.I)
-                if tag == 'ecel':
-                    text = ""
-                grid[r_idx][col_idx] = {
-                    'text': text,
-                    'rowspan': 1,
-                    'colspan': 1,
-                    'valid': True
-                }
-                col_idx += 1
-                
-            elif tag == 'lcel':
-                search_c = col_idx - 1
-                found = False
-                while search_c >= 0:
-                    if len(grid[r_idx]) > search_c:
-                        cell = grid[r_idx][search_c]
-                        if cell and cell.get('valid'):
-                            cell['colspan'] += 1
-                            found = True
-                            break
-                    search_c -= 1
-                
-                if found:
-                    grid[r_idx][col_idx] = {'valid': False, 'type': 'lcel'}
-                else:
-                    grid[r_idx][col_idx] = {
-                        'text': '',
-                        'rowspan': 1,
-                        'colspan': 1,
-                        'valid': True
-                    }
-                col_idx += 1
-                
-            elif tag == 'ucel':
-                search_r = r_idx - 1
-                found = False
-                while search_r >= 0:
-                    if len(grid[search_r]) > col_idx:
-                        cell = grid[search_r][col_idx]
-                        if cell and cell.get('valid'):
-                            cell['rowspan'] += 1
-                            found = True
-                            break
-                    search_r -= 1
-                
-                if found:
-                    grid[r_idx][col_idx] = {'valid': False, 'type': 'ucel'}
-                else:
-                    grid[r_idx][col_idx] = {
-                        'text': '',
-                        'rowspan': 1,
-                        'colspan': 1,
-                        'valid': True
-                    }
-                col_idx += 1
-                
-            elif tag == 'xcel':
-                grid[r_idx][col_idx] = {'valid': False, 'type': 'xcel'}
-                col_idx += 1
-            else:
-                col_idx += 1
-    
-    html_parts = ['<table>']
-    
-    for row in grid:
-        html_parts.append('<tr>')
-        for cell in row:
-            if cell is None:
-                continue
-            elif cell.get('valid'):
-                attrs = []
-                if cell['rowspan'] > 1:
-                    attrs.append(f'rowspan="{cell["rowspan"]}"')
-                if cell['colspan'] > 1:
-                    attrs.append(f'colspan="{cell["colspan"]}"')
-                
-                attr_str = ' ' + ' '.join(attrs) if attrs else ''
-                # Cell content is already serialized HTML from html2otsl;
-                # preserve tags, entities and leading/trailing whitespace.
-                raw_text = cell['text'].replace('\r\n', '\n').replace('\r', '\n')
-                # Preserve embedded HTML tags/entities while escaping plain
-                # text, and represent OTSL text newlines as HTML line breaks.
-                chunks = re.split(r'(<[A-Za-z][^>]*>)', raw_text)
-                rendered = []
-                for i, chunk in enumerate(chunks):
-                    if i % 2:
-                        rendered.append('<br>' if re.fullmatch(r'<br\s*/?>', chunk, flags=re.I) else chunk)
-                    else:
-                        chunk = re.sub(r'&(?!(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);)', '&amp;', chunk)
-                        chunk = chunk.replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace("'", '&#x27;')
-                        rendered.append(chunk.replace('\n', '<br>'))
-                text = ''.join(rendered)
-                html_parts.append(f'<td{attr_str}>{text}</td>')
-        html_parts.append('</tr>')
-    
-    html_parts.append('</table>')
-    return ''.join(html_parts)
-
-
-TABLE_IMAGE_PATTERN = re.compile(
-    r"\[img\]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*"
-    r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*"
-    r"(-?\d+(?:\.\d+)?)\s*\]\s*\[/img\]",
-    flags=re.IGNORECASE,
-)
-
-
-def _replace_table_image_markers(
-    content: str,
-    table_image: Image.Image | None,
-    doc_name: str | None,
-    picture_count: list[int] | None,
-    use_base64: bool,
-    image_dir: Path | None,
-) -> str:
-    if not TABLE_IMAGE_PATTERN.search(content):
-        return content
-    if table_image is None:
-        return content
-    if not use_base64 and image_dir is None:
-        raise ValueError("image_dir is required for embedded table images")
-    if not use_base64 and picture_count is None:
-        raise ValueError("picture_count is required for embedded table images")
-
-    refs = {}
-    width, height = table_image.size
-
-    def replace(match):
-        normalized_bbox = tuple(float(value) for value in match.groups())
-        image_ref = refs.get(normalized_bbox)
-        if image_ref is None:
-            bbox = _map_bbox_to_image(normalized_bbox, width, height)
-            crop = table_image.crop(tuple(bbox))
-            if use_base64:
-                image_ref = image_to_png_data_uri(crop)
-            else:
-                sub_idx = picture_count[0]
-                picture_count[0] += 1
-                image_ref = save_picture_block(crop, image_dir, doc_name, sub_idx)
-            refs[normalized_bbox] = image_ref
-        return (
-            f'<img src="{escape(image_ref, quote=True)}" '
-            'alt="embedded table image" />'
-        )
-
-    return TABLE_IMAGE_PATTERN.sub(replace, content)
-
-
-def process_formula(content: str):
-    content = content.strip('$').strip()
-    # Collapse repeated \quad sequences (>=5).
-    content = re.sub(
-        r'(?:\\quad\s*){5,}',
-        r'\\quad ',
-        content
-    )
-
-    # Collapse repeated \qquad sequences (>=5).
-    content = re.sub(
-        r'(?:\\qquad\s*){5,}',
-        r'\\qquad ',
-        content
-    ).strip()
-
-    # Extract trailing (xxx). TODO: remove tag{}.
-    match = re.search(
-        r'(?:\\quad|\\qquad|\\eqno)\s*\(([^()]*)\)\s*$'
-        r'|\\tag\{([^{}]*)\}\s*$',
-        content
-    )
-
-    extracted = None
-    if match:
-        extracted = match.group(1)
-        content = content[:match.start()].rstrip()
-
-    begin_env = None
-    # Detect leading \begin{xx}.
-    begin_match = re.match(r'^\\begin\{([^\}]+)\}', content)
-    if begin_match:
-        begin_env = begin_match.group(1)
-        # Remove leading \begin{xx}.
-        content = content[begin_match.end():].lstrip()
-
-        # Detect whether the matching \end{xx} is at the end.
-        end_pattern = rf'\\end\{{{re.escape(begin_env)}\}}\s*$'
-        end_match = re.search(end_pattern, content)
-        if end_match:
-            # Remove trailing \end{xx}.
-            content = content[:end_match.start()].rstrip()
-
-
-    # Extract trailing (xxx).
-    match = re.search(
-        r'(?:\\quad|\\qquad|\\eqno)\s*\(([^()]*)\)\s*$'
-        r'|\\tag\{([^{}]*)\}\s*$',
-        content
-    )
-
-    if match:
-        extracted = match.group(1)
-        content = content[:match.start()].rstrip()
-
-    # ===== Restore begin/end =====
-
-    if begin_env:
-        content = f"\\begin{{{begin_env}}}\n{content}\n\\end{{{begin_env}}}"
-
-    return content, extracted
-
-
-def detect_repeat_token(
-    predicted_tokens: str,
-    base_max_repeats: int = 4,
-    window_size: int = 500,
-    cut_from_end: int = 0,
-    scaling_factor: float = 3.0,
-):
-    if cut_from_end > 0:
-        predicted_tokens = predicted_tokens[:-cut_from_end]
-
-    if not predicted_tokens:
-        return False
-
-    max_seq_len = min(window_size // 2, len(predicted_tokens))
-    for seq_len in range(1, max_seq_len + 1):
-        candidate_seq = predicted_tokens[-seq_len:]
-        max_repeats = int(base_max_repeats * (1 + scaling_factor / seq_len))
-
-        # The detector only needs to know whether the repeat count exceeds
-        # the threshold.  Checking the required suffix in one C-level call is
-        # equivalent to the backward scan, without work proportional to the
-        # full output length.
-        if predicted_tokens.endswith(candidate_seq * (max_repeats + 1)):
-            return True
-
-    return False
-
-
-def _should_retry_repeat_output(raw: str) -> bool:
-    raw = raw or ""
-    return detect_repeat_token(raw) or (
-        len(raw) > 50 and detect_repeat_token(raw, cut_from_end=50)
-    )
 
 
 def batch_inference_with_repeat_retry(
@@ -816,72 +340,6 @@ def batch_inference_with_repeat_retry(
         retries += 1
 
     return outputs
-
-
-def _format_block_fields(
-    task: dict,
-    raw: str,
-    doc_name: str | None,
-    picture_count: list[int] | None,
-    use_base64: bool,
-    image_dir: Path | None,
-) -> dict:
-    label = task["label"]
-    content = (raw or "").strip()
-    fields = {}
-    if label == "Formula":
-        content, extracted = process_formula(content)
-        content = "$$\n" + content + "\n$$\n"
-        if extracted:
-            content = content + extracted
-    elif label == "Table":
-        if os.getenv("MOCR2_TABLE_HTML", "0") == "1":
-            content = _replace_table_image_markers(
-                content, task.get("image"), doc_name, picture_count, use_base64, image_dir
-            )
-        else:
-            fields["otsl"] = content
-            content = _replace_table_image_markers(
-                otsl_to_html(content),
-                task.get("image"),
-                doc_name,
-                picture_count,
-                use_base64,
-                image_dir,
-            )
-    elif label == "Picture":
-        if use_base64:
-            image_ref = image_to_png_data_uri(task["image"])
-        else:
-            if image_dir is None:
-                raise ValueError("image_dir is required when use_base64 is False")
-            if picture_count is None:
-                raise ValueError("picture_count is required for Picture blocks")
-            sub_idx = picture_count[0]
-            picture_count[0] += 1
-            image_ref = save_picture_block(task["image"], image_dir, doc_name, sub_idx)
-        content = f"![image]({image_ref})"
-    elif label == "Title":
-        content = "# " + content.replace("\n", "\n# ")
-    elif label == "Section-header":
-        content = "## " + content.replace("\n", "\n## ")
-    elif not task["need_infer"]:
-        content = ""
-    fields["content"] = content
-    return fields
-
-
-def _format_block_content(
-    task: dict,
-    raw: str,
-    doc_name: str | None,
-    picture_count: list[int] | None,
-    use_base64: bool,
-    image_dir: Path | None,
-) -> str:
-    return _format_block_fields(
-        task, raw, doc_name, picture_count, use_base64, image_dir
-    )["content"]
 
 
 def _build_page_tasks(page_idx, image, layouts, doc_id=None):
@@ -943,220 +401,6 @@ def _recognize_one_block(
         )[0]
         retries += 1
     return raw
-
-
-def draw_layout_pdf(images: list[Image.Image], layouts_per_page: list[list[dict]], save_pdf_path: str):
-    vis_pages = []
-    for img, items in zip(images, layouts_per_page):
-        canvas = img.convert("RGB").copy()
-        draw = ImageDraw.Draw(canvas)
-        for i, it in enumerate(items):
-            x1, y1, x2, y2 = it["bbox"]
-            label = it.get("label", "")
-            draw.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=2)
-            ty = max(0, y1 - 12)
-            draw.text((x1, ty), str(i)+': '+label, fill=(255, 0, 0))
-        vis_pages.append(canvas)
-
-    if not vis_pages:
-        return
-    os.makedirs(os.path.dirname(save_pdf_path), exist_ok=True)
-    vis_pages[0].save(save_pdf_path, "PDF", resolution=100.0, save_all=True, append_images=vis_pages[1:])
-
-def result2md(
-    names: list[str],
-    results: list[list[dict]],
-    save_dir: str | None = None,
-    keep_header_footer: bool = False,
-):
-    md_list = []
-    out_dir = None
-    if save_dir:
-        out_dir = Path(save_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-    for i, pdf_items in enumerate(results):
-        lines = []
-        for item in pdf_items:
-            if not keep_header_footer and item.get("label") in {"Page-header", "Page-footer"}:
-                continue
-            content = (item.get("content") or "").strip()
-            if content:
-                lines.append(content)
-
-        md = "\n\n".join(lines).strip() + ("\n" if lines else "")
-        md = md.replace("�", '') # Remove invalid characters
-        md_list.append(md)
-
-        if out_dir is not None:
-            (out_dir / make_artifact_filename(names[i], ".md")).write_text(md, encoding="utf-8")
-
-    return md_list
-
-
-def _render_pdf_page(pdf, page_idx: int) -> Image.Image:
-    with PDFIUM_LOCK:
-        page = pdf[page_idx]
-        try:
-            bitmap = page.render(scale=200 / 72)
-            try:
-                return bitmap.to_pil().convert("RGB")
-            finally:
-                close_bitmap = getattr(bitmap, "close", None)
-                if callable(close_bitmap):
-                    close_bitmap()
-        finally:
-            close_page = getattr(page, "close", None)
-            if callable(close_page):
-                close_page()
-
-
-def load_pdf_images(pdf_path: str):
-    try:
-        import pypdfium2 as pdfium
-    except Exception as e:
-        raise ImportError("Reading PDF files requires pypdfium2") from e
-
-    with PDFIUM_LOCK:
-        pdf = pdfium.PdfDocument(pdf_path)
-        try:
-            return [_render_pdf_page(pdf, page_idx) for page_idx in range(len(pdf))]
-        finally:
-            close_pdf = getattr(pdf, "close", None)
-            if callable(close_pdf):
-                close_pdf()
-
-
-class _PdfRenderer:
-    def __init__(self, max_open_documents: int = 16):
-        self.max_open_documents = max(1, int(max_open_documents))
-        self._cache = OrderedDict()
-
-    @staticmethod
-    def _close_handle(pdf):
-        close_pdf = getattr(pdf, "close", None)
-        if callable(close_pdf):
-            close_pdf()
-
-    def render(self, pdf_path: str | Path, page_idx: int) -> Image.Image:
-        try:
-            import pypdfium2 as pdfium
-        except Exception as exc:
-            raise ImportError("Reading PDF files requires pypdfium2") from exc
-
-        with PDFIUM_LOCK:
-            key = str(Path(pdf_path).resolve())
-            pdf = self._cache.pop(key, None)
-            if pdf is None:
-                pdf = pdfium.PdfDocument(key)
-            self._cache[key] = pdf
-            while len(self._cache) > self.max_open_documents:
-                _, stale_pdf = self._cache.popitem(last=False)
-                self._close_handle(stale_pdf)
-            return _render_pdf_page(pdf, page_idx)
-
-    def close(self):
-        with PDFIUM_LOCK:
-            handles = list(self._cache.values())
-            self._cache.clear()
-            for pdf in handles:
-                try:
-                    self._close_handle(pdf)
-                except Exception:
-                    pass
-
-
-def _is_jpeg_source(source) -> bool:
-    if source is None:
-        return False
-    source = str(source).lower()
-    return source.endswith((".jpg", ".jpeg")) or ".jpg?" in source or ".jpeg?" in source
-
-
-def _apply_jpeg_orientation(img: Image.Image, source=None) -> Image.Image:
-    if _is_jpeg_source(source) or (getattr(img, "format", None) or "").upper() == "JPEG":
-        return ImageOps.exif_transpose(img)
-    return img
-
-
-def open_oriented_image(image_path: Union[str, Path]) -> Image.Image:
-    img = Image.open(image_path)
-    return _apply_jpeg_orientation(img, image_path)
-
-
-def load_image_from_base64(image: Union[bytes, str]) -> Image.Image:
-    """load image from base64 format."""
-    return Image.open(BytesIO(base64.b64decode(image)))
-
-
-def load_image(image_url: Union[str, Path, Image.Image], max_pixels: int = None, min_pixels: int = None, max_size: int = None, min_size: int = None, resize: int = None) -> Image.Image:
-    """load image from url, local path or openai GPT4V."""
-    FETCH_TIMEOUT = int(os.environ.get('LMDEPLOY_FETCH_TIMEOUT', 10))
-    headers = {
-        'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-    }
-    try:
-        ImageFile.LOAD_TRUNCATED_IMAGES = True
-        if isinstance(image_url, Image.Image):
-            img = _apply_jpeg_orientation(image_url)
-        else:
-            image_source = str(image_url)
-        if isinstance(image_url, Image.Image):
-            pass
-        elif image_source.startswith('http'):
-            response = requests.get(image_source, headers=headers, timeout=FETCH_TIMEOUT)
-            response.raise_for_status()
-            img = Image.open(BytesIO(response.content))
-            img = _apply_jpeg_orientation(img, image_source)
-        elif image_source.startswith('data:image'):
-            img = load_image_from_base64(image_source.split(',')[1])
-            img = _apply_jpeg_orientation(img, image_source)
-        else:
-            # Load image from local path
-            img = open_oriented_image(image_source)
-
-        # check image valid
-        img = img.convert('RGB')
-        if resize:
-            img = img.resize([img.size[0]*2,img.size[1]*2], Image.LANCZOS)
-
-        # resize image if too small
-        if min_pixels and img.size[0] * img.size[1] < min_pixels:
-            scale = (min_pixels / (img.size[0] * img.size[1])) ** 0.5
-            new_size = (int(img.size[0] * scale), int(img.size[1] * scale))
-            img = img.resize(new_size, Image.LANCZOS)
-        if min_size and min(img.size) < min_size:
-            scale = min_size / min(img.size)
-            new_size = (int(img.size[0] * scale), int(img.size[1] * scale))
-            img = img.resize(new_size, Image.LANCZOS)
-
-        # resize image if too large
-        if max_pixels and img.size[0] * img.size[1] > max_pixels:
-            scale = (max_pixels / (img.size[0] * img.size[1])) ** 0.5
-            new_size = (int(img.size[0] * scale), int(img.size[1] * scale))
-            img = img.resize(new_size, Image.LANCZOS)
-        elif max_size and max(img.size) > max_size:
-            scale = max_size / max(img.size)
-            new_size = (int(img.size[0] * scale), int(img.size[1] * scale))
-            img = img.resize(new_size, Image.LANCZOS)
-        
-        if max(img.size[0], img.size[1]) / min(img.size[0], img.size[1]) > 200:
-            img = Image.new('RGB', (32, 32))
-    except Exception as error:
-        if isinstance(image_url, str) and len(image_url) > 100:
-            image_url = image_url[:100] + ' ...'
-        print(f'--------{error}, image_url={image_url}')
-        # use dummy image
-        img = Image.new('RGB', (32, 32))
-
-    return img
-
-
-def _list_input_files(input_path: str):
-    p = Path(input_path)
-    return [p] if p.is_file() else sorted([x for x in p.iterdir() if x.is_file()])
 
 
 def _count_pending_documents(input_path: str, md_dir: Path, skip_processed: bool) -> int:
@@ -1284,20 +528,6 @@ def _iter_input_page_events(
                     True,
                 )
         doc_id += 1
-
-
-def _doc_image_size(images: list[Image.Image]):
-    sizes = [[int(img.size[0]), int(img.size[1])] for img in images]
-    return sizes[0] if len(sizes) == 1 else sizes
-
-
-def build_result_record(doc: dict, layouts: list[dict]):
-    return {
-        "image_name": doc.get("image_name") or f"{doc.get('name', '')}",
-        "image_path": doc.get("image_path") or "",
-        "image_size": doc.get("image_size") or _doc_image_size(doc.get("images", [])),
-        "layouts": layouts,
-    }
 
 
 def run_streaming_pipeline(
@@ -1561,7 +791,7 @@ def run_streaming_pipeline(
                     for recs in state["page_results"]:
                         recs = sorted(recs, key=lambda x: x.pop("_block_idx", 0))
                         doc_results.extend(recs)
-                    record = build_result_record(state["doc"], doc_results)
+                    record = build_result_record(state["doc"], doc_results, merge_tables=args.merge_cross_page_tables)
 
                 name = state["doc"]["name"]
                 if pbar is not None:
@@ -1578,7 +808,7 @@ def run_streaming_pipeline(
                 )
                 result2md(
                     [name],
-                    [doc_results],
+                    [record["layouts"]],
                     save_dir=str(md_dir),
                     keep_header_footer=args.keep_header_footer,
                 )
@@ -2022,6 +1252,7 @@ class PipelineConfig:
     retry_repeat: bool = False
     retry_repeat_max_retries: int = 3
     keep_header_footer: bool = False
+    merge_cross_page_tables: bool = False
     use_base64: bool = False
     show_progress_bar: bool = False
     verbose: bool = True
@@ -2154,6 +1385,7 @@ def build_pipeline_args(config: PipelineConfig):
         retry_repeat=config.retry_repeat,
         retry_repeat_max_retries=config.retry_repeat_max_retries,
         keep_header_footer=config.keep_header_footer,
+        merge_cross_page_tables=config.merge_cross_page_tables,
         use_base64=config.use_base64,
     )
 
@@ -2767,14 +1999,14 @@ class ServicePipelinePool:
                 results = [record for page in job.page_results for record in page]
                 image_sizes = job.doc["image_size"]
                 job.doc["image_size"] = image_sizes[0] if len(image_sizes) == 1 else image_sizes
-                record = build_result_record(job.doc, results)
+                record = build_result_record(job.doc, results, merge_tables=job.config.merge_cross_page_tables)
             name = job.doc["name"]
             (job.dirs.json_dir / make_artifact_filename(name, ".json")).write_text(
                 json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8"
             )
             result2md(
                 [name],
-                [results],
+                [record["layouts"]],
                 save_dir=str(job.dirs.md_dir),
                 keep_header_footer=job.config.keep_header_footer,
             )
@@ -2819,100 +2051,6 @@ class ServicePipelinePool:
         self.pdf_renderer.close()
         self.page_executor.shutdown(wait=True)
         self.output_executor.shutdown(wait=True)
-
-
-def load_all_results(out_dir: str | Path):
-    path = Path(out_dir) / "all_results.json"
-    if not path.exists():
-        return []
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def load_markdowns(md_dir: str | Path):
-    return [
-        path.read_text(encoding="utf-8")
-        for path in sorted(Path(md_dir).glob("*.md"))
-    ]
-
-
-def zip_dir(src_dir: str | Path, zip_path: str | Path):
-    src_dir = Path(src_dir)
-    zip_path = Path(zip_path)
-    already_compressed = {
-        ".7z", ".avi", ".gif", ".gz", ".jpeg", ".jpg", ".mp3", ".mp4",
-        ".pdf", ".png", ".rar", ".webp", ".zip",
-    }
-    with zipfile.ZipFile(
-        zip_path,
-        "w",
-        zipfile.ZIP_DEFLATED,
-        compresslevel=1,
-    ) as zipf:
-        for path in src_dir.rglob("*"):
-            if path.is_file() and path != zip_path:
-                compression = (
-                    zipfile.ZIP_STORED
-                    if path.suffix.lower() in already_compressed
-                    else zipfile.ZIP_DEFLATED
-                )
-                zipf.write(
-                    path,
-                    path.relative_to(src_dir),
-                    compress_type=compression,
-                    compresslevel=1 if compression == zipfile.ZIP_DEFLATED else None,
-                )
-
-
-def _list_single_task_inputs(input_path: str | Path):
-    p = Path(input_path)
-    files = [p] if p.is_file() else sorted([x for x in p.iterdir() if x.is_file()])
-    return [x for x in files if x.suffix.lower() in INPUT_EXTS]
-
-
-def _load_task_images(input_file: str | Path):
-    input_file = Path(input_file)
-    suffix = input_file.suffix.lower()
-    if suffix == ".pdf":
-        return load_pdf_images(str(input_file))
-    if suffix in IMAGE_EXTS:
-        return [load_image(str(input_file))]
-    raise ValueError(f"Unsupported file type for single task recognition: {input_file}")
-
-
-def _format_single_task_markdown(outputs: list[str]):
-    if not outputs:
-        return ""
-    if len(outputs) == 1:
-        content = (outputs[0] or "").strip()
-    else:
-        parts = []
-        for idx, raw in enumerate(outputs, 1):
-            parts.append(f"## Page {idx}\n\n{(raw or '').strip()}")
-        content = "\n\n".join(parts).strip()
-    return content + ("\n" if content else "")
-
-
-def _format_single_task_page(
-    task: str,
-    raw: str,
-    image: Image.Image | None,
-    doc_name: str,
-    picture_count: list[int] | None,
-    image_dir: Path | None,
-) -> dict:
-    label = {"text": "Text", "formula": "Formula", "table": "Table"}[task]
-    return _format_block_fields(
-        {
-            "label": label,
-            "need_infer": True,
-            "image": image,
-        },
-        raw,
-        doc_name,
-        picture_count,
-        False,
-        image_dir,
-    )
 
 
 def _run_single_task_with_model(input_path, output_path, task, model):

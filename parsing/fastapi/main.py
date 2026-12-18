@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import aiofiles
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -54,6 +55,7 @@ DEFAULT_OUTPUT_DIR = str(PARSING_DIR / "output" / "fastapi_outputs")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 INPUT_EXTS = IMAGE_EXTS | {".pdf"}
 MAX_COMPONENT_BYTES = 255
+VLLM_QUEUE_METRIC = re.compile(r"^vllm:num_requests_(running|waiting)(?:\{[^\n]*\})?\s+([0-9.eE+-]+)", re.M)
 
 
 class TaskResponse(BaseModel):
@@ -89,8 +91,10 @@ class Settings:
         self.end2end = os.getenv("MOCR2_END2END", "0").lower() in {"1", "true", "yes"}
         self.retry_repeat = os.getenv("MOCR2_RETRY_REPEAT", "0").lower() in {"1", "true", "yes"}
         self.keep_header_footer = os.getenv("MOCR2_KEEP_HEADER_FOOTER", "0").lower() in {"1", "true", "yes"}
+        self.merge_cross_page_tables = os.getenv("MOCR2_MERGE_CROSS_PAGE_TABLES", "0").lower() in {"1", "true", "yes"}
         self.use_base64 = os.getenv("MOCR2_USE_BASE64", "0").lower() in {"1", "true", "yes"}
         self.debug = os.getenv("MOCR2_DEBUG", "0").lower() in {"1", "true", "yes"}
+        self.check_model_health = False
         self.output_dir = os.getenv("MOCR2_OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
 
 
@@ -123,8 +127,11 @@ def configure_from_args(argv=None):
     parser.add_argument("--end2end", action="store_true", default=settings.end2end, help="Use end-to-end parsing prompt instead of layout followed by block recognition.")
     parser.add_argument("--retry-repeat", action="store_true", default=settings.retry_repeat, help="Retry recognition when the generated output contains suspicious repetition. Disabled by default.")
     parser.add_argument("--keep-header-footer", action="store_true", default=settings.keep_header_footer, help="Keep Page-header and Page-footer blocks in markdown output.")
+    parser.add_argument("--merge-cross-page-tables", action="store_true",
+                        default=settings.merge_cross_page_tables, help="Merge adjacent OCR table fragments across page boundaries.")
     parser.add_argument("--use-base64", action="store_true", default=settings.use_base64, help="Embed Picture blocks as base64 in markdown instead of saving image files.")
     parser.add_argument("--debug", action="store_true", default=settings.debug, help="Print full service-pipeline tracebacks and expose exception details in HTTP 500 responses.")
+    parser.add_argument("--check-model-health", action="store_true", help="Report vLLM readiness and queue metrics in /health.")
     parser.add_argument("--output-dir", default=settings.output_dir, help="Directory where API request outputs are saved.")
     parser.add_argument("--api-host", default=os.getenv("MOCR2_API_HOST", "0.0.0.0"), help="Host address for the FastAPI server.")
     parser.add_argument("--api-port", "-p", type=int, default=int(os.getenv("MOCR2_API_PORT", "8000")), help="Port for the FastAPI server.")
@@ -146,8 +153,10 @@ def configure_from_args(argv=None):
     settings.end2end = args.end2end
     settings.retry_repeat = args.retry_repeat
     settings.keep_header_footer = args.keep_header_footer
+    settings.merge_cross_page_tables = args.merge_cross_page_tables
     settings.use_base64 = args.use_base64
     settings.debug = args.debug
+    settings.check_model_health = args.check_model_health
     settings.output_dir = args.output_dir
     return args
 
@@ -191,18 +200,23 @@ def initialize_backend():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_backend()
-    yield
-    if service_pool is not None:
-        service_pool.close()
-    executor.shutdown(wait=True)
-    backend_manager.close()
+    async with httpx.AsyncClient(timeout=1.0, trust_env=False) as client:
+        app.state.health_client = client
+        try:
+            yield
+        finally:
+            if service_pool is not None:
+                service_pool.close()
+            executor.shutdown(wait=True)
+            backend_manager.close()
 
 
 # Do not consume the embedding process' argv during import (pytest, gunicorn,
-# and RAGFlow workers all import ``app``). CLI arguments are parsed in __main__.
-cli_args = configure_from_args([])
+# and RAGFlow workers all import ``app``).
+cli_args = configure_from_args(None if __name__ == "__main__" else [])
 executor = ThreadPoolExecutor(max_workers=settings.api_workers)
 api_admission = asyncio.Semaphore(settings.api_workers)
+active_requests = 0
 
 app = FastAPI(
     title="MonkeyOCRv2 API",
@@ -218,6 +232,7 @@ app.mount("/static", StaticFiles(directory=settings.output_dir), name="static")
 
 @app.middleware("http")
 async def limit_parse_concurrency(request, call_next):
+    global active_requests
     limited_paths = {"/parse", "/ocr/text", "/ocr/formula", "/ocr/table"}
     if request.url.path not in limited_paths:
         return await call_next(request)
@@ -228,9 +243,11 @@ async def limit_parse_concurrency(request, call_next):
             headers={"Retry-After": "1"},
         )
     await api_admission.acquire()
+    active_requests += 1
     try:
         return await call_next(request)
     finally:
+        active_requests -= 1
         api_admission.release()
 
 
@@ -241,7 +258,7 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    return {
+    result = {
         "status": "healthy" if backend["loaded"] else "initializing",
         "backend": "server",
         "server_url": settings.server_url or None,
@@ -250,11 +267,30 @@ async def health_check():
         "server_max_inflight": settings.server_max_inflight,
         "page_max_inflight": settings.page_max_inflight,
         "api_workers": settings.api_workers,
+        "active_requests": active_requests,
         "preprocess_wait_seconds": settings.preprocess_wait_seconds,
         "skip_preprocess": settings.skip_preprocess,
         "retry_repeat": settings.retry_repeat,
         "debug": settings.debug,
     }
+    if settings.check_model_health and backend["loaded"]:
+        url = backend["model"].server_url.removesuffix("/v1")
+        try:
+            response = await app.state.health_client.get(url + "/health")
+            response.raise_for_status()
+        except httpx.HTTPError:
+            result["status"] = "unavailable"
+            return JSONResponse(result, status_code=503)
+        try:
+            response = await app.state.health_client.get(url + "/metrics")
+            response.raise_for_status()
+            queue = {}
+            for metric, value in VLLM_QUEUE_METRIC.findall(response.text):
+                queue[metric] = queue.get(metric, 0) + int(float(value))
+            result["model_queue"] = queue
+        except (httpx.HTTPError, ValueError, OverflowError):
+            pass
+    return result
 
 
 @app.post("/ocr/text", response_model=TaskResponse)
@@ -386,6 +422,7 @@ async def parse_document_internal(file: UploadFile):
                 retry_repeat=settings.retry_repeat,
                 retry_repeat_max_retries=3,
                 keep_header_footer=settings.keep_header_footer,
+                merge_cross_page_tables=settings.merge_cross_page_tables,
                 use_base64=settings.use_base64,
                 verbose=False,
             )
@@ -440,7 +477,8 @@ async def run_document_pipeline(file: UploadFile, *, start_page_id: int = 0, end
             backend=get_backend_config(), page_max_inflight=settings.page_max_inflight,
             draw_layout=False, end2end=settings.end2end, skip_processed=False,
             retry_repeat=settings.retry_repeat, retry_repeat_max_retries=3,
-            keep_header_footer=settings.keep_header_footer, use_base64=settings.use_base64,
+            keep_header_footer=settings.keep_header_footer, merge_cross_page_tables=settings.merge_cross_page_tables,
+            use_base64=settings.use_base64,
             verbose=False,
         ))
         markdowns = sorted(p for p in run_dir.rglob("*.md") if p.is_file())
@@ -530,7 +568,6 @@ async def save_upload(file: UploadFile, output_dir: Path) -> Path:
 if __name__ == "__main__":
     import uvicorn
 
-    cli_args = configure_from_args()
     uvicorn.run(
         app,
         host=cli_args.api_host,

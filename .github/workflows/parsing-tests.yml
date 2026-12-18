@@ -25,7 +25,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install test dependencies
-        run: python -m pip install pytest pillow requests fastapi python-multipart aiofiles
+        run: python -m pip install pytest pillow requests fastapi python-multipart aiofiles httpx
       - name: Run parsing regression tests
         run: python -m pytest parsing/tests -q
       - name: Run FastAPI parse-zip contract tests
