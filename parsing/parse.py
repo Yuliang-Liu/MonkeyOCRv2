@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--retry-repeat", action="store_true", help="Retry recognition outputs when repeated tokens are detected")
     parser.add_argument("--retry-repeat-max-retries", type=int, default=3, help="Maximum retry attempts for repeated-token outputs")
     parser.add_argument("--keep-header-footer", action="store_true", help="Keep Page-header and Page-footer blocks in markdown output; JSON output always keeps them")
+    parser.add_argument("--merge-cross-page-tables", action="store_true",
+                        help="Merge adjacent OCR table fragments across page boundaries")
     parser.add_argument("--use-base64", "--use_base64", action="store_true", default=False, help="Write Picture blocks as base64 in markdown; by default images are saved to output/images and referenced by relative path")
     args = parser.parse_args()
 
@@ -75,6 +77,7 @@ def main():
                 retry_repeat=args.retry_repeat,
                 retry_repeat_max_retries=args.retry_repeat_max_retries,
                 keep_header_footer=args.keep_header_footer,
+                merge_cross_page_tables=args.merge_cross_page_tables,
                 use_base64=args.use_base64,
                 show_progress_bar=True,
             ),

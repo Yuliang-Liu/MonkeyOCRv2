@@ -27,7 +27,7 @@ def vllm_version_tuple() -> tuple[int, ...]:
 
 
 installed = vllm_version_tuple()
-if installed == (0, 11):
+if installed[:2] == (0, 11):
     from modeling import modeling_monkeyocrv2_vllm_011  # noqa: F401
 elif installed >= (0, 25):
     from modeling import modeling_monkeyocrv2_vllm  # noqa: F401
@@ -47,7 +47,7 @@ def build_vllm_argv(args) -> list[str]:
     argv = [
         "vllm",
         "serve",
-        args.model_path,
+        str(args.model_path),
         "--tensor-parallel-size",
         str(args.tensor_parallel_size),
         "--gpu-memory-utilization",
@@ -156,8 +156,8 @@ def main():
 
     ensure_model_path(args.model_path)
     installed_version = vllm_version_tuple()
-    if installed_version < (0, 12) and args.draft_model:
-        parser.error("--draft-model requires vLLM >= 0.12; DFlash is unavailable in vLLM < 0.12")
+    if installed_version < (0, 25) and args.draft_model:
+        parser.error("--draft-model requires vLLM >= 0.25")
     if args.draft_model:
         ensure_model_path(args.draft_model)
         ensure_dflash_support()
